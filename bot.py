@@ -4,6 +4,7 @@ import re
 from collections import defaultdict, deque
 from typing import Dict, List, Optional, Set, Tuple
 
+from aiohttp import web
 from pyrogram import Client, enums, filters
 from pyrogram.errors import SessionPasswordNeeded
 from pyrogram.types import ChatPermissions, Message
@@ -11,12 +12,13 @@ from pyrogram.types import ChatPermissions, Message
 # ==========================================
 # CONFIGURATION
 # ==========================================
-API_ID = 21169718
-API_HASH = "ecd5f5f839b83c4262d2a9b4bbbca095"
+API_ID = int(os.getenv("API_ID") or "21169718")
+API_HASH = os.getenv("API_HASH") or "ecd5f5f839b83c4262d2a9b4bbbca095"
 BOT_TOKEN = os.getenv("BOT_TOKEN") or "9185103981:AAHmPmTICn_Be9SJcJ8sfXsAvdZ_6A4lRtM"
-OWNER_ID = 8798123736
+OWNER_ID = int(os.getenv("OWNER_ID") or "8798123736")
+PORT = int(os.getenv("PORT") or "10000")
 
-# Assistant account String Session ရှိရင် ထည့်ပါ၊ မရှိရင် "" ထားပြီး run ရင် ဖုန်းနံပါတ် တောင်းပါမည်
+# Assistant account String Session (Render Environment Variables မှာ SESSION_STRING ထည့်ပါ)
 SESSION_STRING = os.getenv("SESSION_STRING") or ""
 
 try:
@@ -25,13 +27,15 @@ except ImportError:
     yt_dlp = None
 
 try:
-    from pytgcalls import PyTgCalls  # type: ignore
-    from pytgcalls.types import MediaStream, AudioQuality, VideoQuality  # type: ignore
+    from pytgcalls import PyTgCalls, filters as fl  # type: ignore
+    from pytgcalls.types import MediaStream, AudioQuality, VideoQuality, Update as TgUpdate  # type: ignore
 except ImportError:
     PyTgCalls = None
+    fl = None
     MediaStream = None
     AudioQuality = None
     VideoQuality = None
+    TgUpdate = None
 
 
 # ==========================================
@@ -54,6 +58,7 @@ user = Client(
 )
 
 call_py: Optional[object] = None
+assistant_ready: bool = False
 
 KNOWN_CHATS: Set[int] = set()
 GUARD_GROUPS: Set[int] = set()
@@ -128,15 +133,17 @@ def extract_media_info(query: str, is_video: bool) -> dict:
             "quiet": True,
             "no_warnings": True,
             "default_search": "ytsearch1",
+            "socket_timeout": 15,
         }
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 target = query if query.startswith(("http://", "https://")) else f"ytsearch1:{query}"
                 info = ydl.extract_info(target, download=False)
-                if "entries" in info and info["entries"]:
+                if isinstance(info, dict) and "entries" in info and info["entries"]:
                     info = info["entries"][0]
-                title = info.get("title") or title
-                stream_url = info.get("url") or stream_url
+                if isinstance(info, dict):
+                    title = info.get("title") or title
+                    stream_url = info.get("url") or stream_url
         except Exception:
             pass
 
@@ -149,6 +156,8 @@ def extract_media_info(query: str, is_video: bool) -> dict:
 
 
 async def ensure_assistant_in_chat(chat_id: int) -> Tuple[bool, str]:
+    if not assistant_ready:
+        return False, "Assistant SESSION_STRING မထည့်ရသေးပါ (Render Env မှာ SESSION_STRING ထည့်ပါ)။"
     try:
         u_me = await user.get_me()
         try:
@@ -209,7 +218,7 @@ async def play_next_in_queue(client: Client, chat_id: int) -> None:
             await client.send_message(chat_id, f"⚠️ ဆက်ဖွင့်မရပါ: `{err}`")
     else:
         CURRENT_PLAYING.pop(chat_id, None)
-        if call_py is not None:
+        if call_py is not None and assistant_ready:
             try:
                 await call_py.leave_call(chat_id)
             except Exception:
@@ -294,7 +303,7 @@ async def stop_cmd(client: Client, message: Message):
     chat_id = message.chat.id
     QUEUES[chat_id].clear()
     CURRENT_PLAYING.pop(chat_id, None)
-    if call_py is not None:
+    if call_py is not None and assistant_ready:
         try:
             await call_py.leave_call(chat_id)
         except Exception:
@@ -481,17 +490,21 @@ async def group_guard_and_chat(client: Client, message: Message):
 
 
 # ==========================================
-# ASSISTANT LOGIN & MAIN RUNNER
+# ASSISTANT LOGIN, RENDER SERVER & MAIN RUNNER
 # ==========================================
-async def start_assistant_user() -> None:
+async def start_assistant_user() -> bool:
     if SESSION_STRING.strip():
         await user.start()
-        return
+        return True
+
+    if os.getenv("RENDER") or os.getenv("PORT"):
+        print("[ASSISTANT WARNING] SESSION_STRING မထည့်ရသေးပါ။ Render Env မှာ SESSION_STRING ထည့်မှ VC ဖွင့်နိုင်မည်။")
+        return False
 
     await user.connect()
     try:
         await user.get_me()
-        return
+        return True
     except Exception:
         pass
 
@@ -520,24 +533,46 @@ async def start_assistant_user() -> None:
         print("================\n")
     except Exception:
         pass
+    return True
+
+
+async def start_web_server() -> web.AppRunner:
+    async def health_check(request):
+        return web.Response(text="SAWE SAWE MUSIC BOT is alive")
+
+    app_web = web.Application()
+    app_web.router.add_get("/", health_check)
+    app_web.router.add_get("/health", health_check)
+    runner = web.AppRunner(app_web)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    return runner
 
 
 async def main():
-    global call_py
-    if not BOT_TOKEN or "YOUR_NEW_BOT_TOKEN_HERE" in BOT_TOKEN:
-        raise ValueError("@BotFather မှာ revoke လုပ်ပြီး ရတဲ့ BOT_TOKEN အသစ်ကို အရင် ထည့်ပါ။")
+    global call_py, assistant_ready
+    if not BOT_TOKEN:
+        raise ValueError("BOT_TOKEN မပါသေးပါ။")
 
+    web_runner = await start_web_server()
     await bot.start()
-    await start_assistant_user()
+    assistant_ready = await start_assistant_user()
 
-    if PyTgCalls is not None:
+    if PyTgCalls is not None and assistant_ready:
         call_py = PyTgCalls(user)
+        if fl is not None and TgUpdate is not None:
+            @call_py.on_update(fl.stream_end())
+            async def on_stream_end(_client, update: TgUpdate):
+                chat_id = getattr(update, "chat_id", None)
+                if chat_id:
+                    await play_next_in_queue(bot, chat_id)
         try:
             await call_py.start()
         except Exception as exc:
             print(f"[PYTGCALLS START WARNING] {exc}")
 
-    print("SAWE SAWE MUSIC BOT & Assistant User are running...")
+    print("SAWE SAWE MUSIC BOT is running...")
     try:
         await asyncio.Event().wait()
     finally:
@@ -546,14 +581,16 @@ async def main():
                 await call_py.stop()
             except Exception:
                 pass
-        try:
-            await user.stop()
-        except Exception:
-            pass
+        if assistant_ready:
+            try:
+                await user.stop()
+            except Exception:
+                pass
         try:
             await bot.stop()
         except Exception:
             pass
+        await web_runner.cleanup()
 
 
 if __name__ == "__main__":
